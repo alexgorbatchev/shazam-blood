@@ -1,0 +1,134 @@
+namespace shazam
+
+pub struct TrackInfo {
+    pub key: str
+    pub title: str
+    pub subtitle: str
+    pub artist_id: str
+    pub shazam_url: str
+    pub photo_url: str
+    pub spotify_uri_query: str
+    pub apple_music_url: str
+    pub ringtone: str
+    pub spotify_url: str
+    pub spotify_uri: str
+    pub youtube_link: str
+}
+
+pub fn recognition_track(doc: std.json.Doc) -> Option<TrackInfo> from {} {
+    if !doc.is_empty() && doc.root().get("track") is .Some(track) && track.is_object() {
+        return .Some(TrackInfo.from_node(track))
+    }
+    .None
+}
+
+pub fn TrackInfo.from_node(track: std.json.DocNode) -> TrackInfo from {} {
+    let info = TrackInfo {
+        key: text_field(track, "key"),
+        title: text_field(track, "title"),
+        subtitle: text_field(track, "subtitle"),
+        artist_id: text_field(track, "artist_id"),
+        shazam_url: text_field(track, "shazam_url"),
+        photo_url: text_field(track, "photo_url"),
+        spotify_uri_query: text_field(track, "spotify_uri_query"),
+        apple_music_url: text_field(track, "apple_music_url"),
+        ringtone: text_field(track, "ringtone"),
+        spotify_url: text_field(track, "spotify_url"),
+        spotify_uri: text_field(track, "spotify_uri"),
+        youtube_link: text_field(track, "youtube_link"),
+    }
+    if info.artist_id.is_empty() && track.get("artists") is .Some(artists) {
+        if artists.at(0) is .Some(artist) { info.artist_id = text_field(artist, "id") }
+    }
+    if info.shazam_url.is_empty() && !info.key.is_empty() {
+        info.shazam_url = "https://www.shazam.com/track/"
+        std.url.encode_component(mut info.shazam_url, info.key)
+    }
+    if info.photo_url.is_empty() && track.get("images") is .Some(images) {
+        info.photo_url = text_field(images, "coverarthq")
+        if info.photo_url.is_empty() { info.photo_url = text_field(images, "coverart") }
+    }
+    if track.get("hub") is .Some(hub) { hub_links(mut info, hub) }
+    if info.youtube_link.is_empty() && track.get("sections") is .Some(sections) {
+        let items = sections.elems()
+        while items.next(sections) is .Some(section) {
+            if std.text.eq_ignore_ascii_case(text_field(section, "type"), "video") {
+                info.youtube_link = text_field(section, "youtubeurl")
+                if !info.youtube_link.is_empty() { break }
+            }
+        }
+    }
+    move info
+}
+
+priv fn service_host(url: std.url.Url, domain: str) -> bool {
+    (url.scheme == "https" || url.scheme == "http")
+        && (url.host == domain || url.host.ends_with(".${domain}"))
+        && url.userinfo.is_empty()
+}
+
+priv fn apple_link(uri: str) -> str {
+    let parsed = try { std.url.parse(uri)? } catch { std.Malformed => return "" }
+    if !service_host(parsed, "music.apple.com") { return "" }
+    let origin = parsed.origin()
+    let path = parsed.path
+    let clean = "${origin}${path}"
+    if parsed.query is .Some(query) {
+        let id: Option<str> = try { .Some(std.url.query_param(query, "i")?) } catch {
+            std.NotFound => Option.None,
+            std.Malformed => Option.None,
+        }
+        if id is .Some(value) { push_query(mut clean, "i", value) }
+    }
+    move clean
+}
+
+priv fn hub_links(mut info: TrackInfo, hub: std.json.DocNode) {
+    if info.apple_music_url.is_empty() && hub.get("options") is .Some(options) {
+        let providers = options.elems()
+        while providers.next(options) is .Some(option) {
+            if option.get("actions") is .Some(actions) {
+                let items = actions.elems()
+                while items.next(actions) is .Some(action) {
+                    let clean = apple_link(text_field(action, "uri"))
+                    if !clean.is_empty() {
+                        info.apple_music_url = move clean
+                        break
+                    }
+                }
+            }
+            if !info.apple_music_url.is_empty() { break }
+        }
+    }
+    if info.ringtone.is_empty() && hub.get("actions") is .Some(actions) {
+        let items = actions.elems()
+        while items.next(actions) is .Some(action) {
+            let uri = text_field(action, "uri")
+            if !uri.is_empty()
+                && (std.text.eq_ignore_ascii_case(text_field(action, "name"), "ringtone")
+                    || std.text.eq_ignore_ascii_case(text_field(action, "type"), "ringtone")
+                    || uri.contains(".m4r")) {
+                info.ringtone = move uri
+                break
+            }
+        }
+    }
+    if hub.get("providers") is .Some(providers) {
+        let entries = providers.elems()
+        while entries.next(providers) is .Some(provider) {
+            if provider.get("actions") is .Some(actions) {
+                let items = actions.elems()
+                while items.next(actions) is .Some(action) {
+                    let uri = text_field(action, "uri")
+                    if uri.starts_with("spotify:search:") {
+                        info.spotify_uri_query = uri[15..].clone()
+                        info.spotify_uri = move uri
+                    } else if info.spotify_url.is_empty() {
+                        let parsed = try { std.url.parse(uri)? } catch { std.Malformed => continue }
+                        if service_host(parsed, "spotify.com") { info.spotify_url = move uri }
+                    }
+                }
+            }
+        }
+    }
+}

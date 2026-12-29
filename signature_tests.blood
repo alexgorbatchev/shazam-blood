@@ -1,0 +1,87 @@
+namespace shazam
+
+test "signature encodes padded bands and absolute passes" {
+    for rate in [8000u32, 11025, 16000, 32000, 44100, 48000] {
+        let signature = Signature {
+            sample_rate: rate,
+            number_samples: rate * 12,
+            bands: [
+                Band { id: 2, peaks: [Peak { pass: 3, magnitude: 6123, frequency_bin: 4096 }] },
+                Band { id: 0, peaks: [
+                    Peak { pass: 7, magnitude: 7200, frequency_bin: 2500 },
+                    Peak { pass: 280, magnitude: 8192, frequency_bin: 3800 },
+                ] },
+            ],
+        }
+        let bytes = signature.encode()?
+        assert word(bytes[..], 0) == 0xcafe2580u32
+        assert word(bytes[..], 8).to_u64() == bytes.len() - 48
+        assert word(bytes[..], 56) == 0x60030040u32
+        assert bytes[69] == 255u8
+        let decoded = Signature.from_uri(signature.to_uri()?)?
+        assert decoded.sample_rate == rate
+        assert decoded.number_samples == rate * 12
+        assert decoded.total_peaks() == 3
+        assert decoded.duration_seconds() == 12.0
+        assert decoded.bands[0].peaks[1].pass == 280u32
+        assert decoded.bands[0].peaks[1].frequency_bin == 3800u16
+        assert decoded.encode()? == bytes
+
+        for i in 0u64..bytes.len() {
+            let refused = try { Signature.decode(bytes[..i])?; false } catch {
+                Error.InvalidSignature => true,
+                Error.Checksum => true,
+                error => fail error,
+            }
+            assert refused
+        }
+        bytes[12] ^= 1u8
+        let checksum = try { Signature.decode(bytes[..])?; false } catch {
+            Error.Checksum => true,
+            error => fail error,
+        }
+        assert checksum
+    }
+}
+
+test "invalid signatures and PCM fail without decoding" {
+    let bad_uri = try { Signature.from_uri("!?")?; false } catch {
+        Error.InvalidSignature => true,
+        error => fail error,
+    }
+    assert bad_uri
+    let bad_rate = try { Signature { sample_rate: 1, number_samples: 0, bands: [] }.encode()?; false } catch {
+        Error.InvalidAudio => true,
+        error => fail error,
+    }
+    assert bad_rate
+    let reversed = Signature {
+        sample_rate: 16000, number_samples: 128,
+        bands: [Band { id: 0, peaks: [
+            Peak { pass: 1, magnitude: 4096, frequency_bin: 2500 },
+            Peak { pass: 0, magnitude: 4096, frequency_bin: 2500 },
+        ] }],
+    }
+    let unordered = try { reversed.encode()?; false } catch {
+        Error.InvalidSignature => true,
+        error => fail error,
+    }
+    assert unordered
+    let invalid_limits = try { Generator.with_limits(0.0, 1)?; false } catch {
+        Error.InvalidLimits => true,
+        error => fail error,
+    }
+    assert invalid_limits
+    let invalid_pcm = try { signature_from_pcm([1i16][..], 16000, 2)?; false } catch {
+        Error.InvalidAudio => true,
+        error => fail error,
+    }
+    assert invalid_pcm
+    let samples = decode_pcm16le([0u8, 128, 255, 127, 255, 255][..])?
+    assert samples[0] == -32768i16
+    assert samples[1] == 32767i16
+    assert samples[2] == -1i16
+    let stereo = Vec.filled(256u64, 32767i16)
+    let .Some(stereo_signature) = signature_from_pcm(stereo[..], 8000, 2)? else { assert false; return }
+    assert stereo_signature.number_samples == 256
+}

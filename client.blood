@@ -1,0 +1,284 @@
+namespace shazam
+
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+pub struct Config {
+    pub language: str = "en-US"
+    pub country: str = "GB"
+    pub timezone: str = "Europe/Moscow"
+    pub timeout_seconds: u32 = 30
+    pub attempts: u32 = 5
+    pub proxy: Option<str> = .None
+    pub user_agent: str = "Shazam/12.9.0 iPhone iOS 16.3.1"
+    pub headers: Vec<Header> = Vec.new()
+    pub web: str = "https://www.shazam.com"
+    pub discovery: str = "https://amp.shazam.com"
+    pub cdn: str = "https://cdn.shazam.com"
+    pub recognition_url: Option<str> = .None
+    pub locations_url: Option<str> = .None
+    pub locations_ttl_seconds: u32 = 3600
+    pub curl: str = "curl"
+    pub ffmpeg: str = "ffmpeg"
+}
+
+pub struct Client {
+    config: Config
+    locations_cache: Option<str> = .None
+    locations_cached_at: u64 = 0
+}
+
+pub fn Client.new(move config: Config) -> Client fails { Error } {
+    if config.language.is_empty() || config.country.is_empty()
+        || config.timeout_seconds == 0 || config.attempts == 0 || config.attempts > 5 {
+        fail Error.InvalidRequest { message: "language and country are required; timeout must be positive and attempts must be 1–5" }
+    }
+    Client { config: move config }
+}
+
+priv fn endpoint(base: str, parts: [str]) -> str fails { Error } {
+    let parsed = parse_http(base)?
+    if parsed.query is .Some(_) || parsed.fragment is .Some(_) {
+        fail Error.InvalidRequest { message: "base endpoints cannot contain queries or fragments" }
+    }
+    let out = base.clone()
+    for part in parts {
+        if part == "." || part == ".." {
+            fail Error.InvalidRequest { message: "invalid endpoint path segment" }
+        }
+        if !out.ends_with("/") { out.push("/") }
+        std.url.encode_component(mut out, part)
+    }
+    move out
+}
+
+priv fn parse_http(raw: str) -> std.url.Url fails { Error } {
+    let parsed = try { std.url.parse(raw)? } catch {
+        _ => fail Error.InvalidRequest { message: "invalid HTTP endpoint" },
+    }
+    if (parsed.scheme != "http" && parsed.scheme != "https")
+        || parsed.host.is_empty() || !parsed.userinfo.is_empty() {
+        fail Error.InvalidRequest { message: "expected an HTTP(S) URL without embedded credentials" }
+    }
+    move parsed
+}
+
+priv fn valid_header(name: str, value: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95) { return false }
+    }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if (b < 32 && b != 9) || b == 127 { return false }
+    }
+    true
+}
+
+priv fn add_header(mut args: Vec<str>, name: str, value: str) fails { Error } {
+    if !valid_header(name, value) {
+        fail Error.InvalidRequest { message: "invalid HTTP header" }
+    }
+    args.push("--header")
+    args.push("${name}: ${value}")
+}
+
+priv fn retryable_status(status: u16) -> bool {
+    status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}
+
+priv fn retryable_exit(code: u8) -> bool {
+    // Proxy/DNS/connect failures, partial transfer, timeout, and send/receive failures.
+    code == 5 || code == 6 || code == 7 || code == 18 || code == 28
+        || code == 52 || code == 55 || code == 56 || code == 92
+}
+
+priv fn request(c: Client, url: str, body_path: Option<str>) -> Response from {}
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let parsed = parse_http(url)?
+    let limit = 16u64 * 1024 * 1024
+    let cmd = std.sys.command(c.config.curl)
+    // Disable curlrc before parsing options. Limit protocols and keep certificate verification on.
+    cmd.args = [
+        "--disable", "--silent", "--show-error", "--globoff", "--proto", "=https,http",
+        "--compressed", "--max-time", decimal(c.config.timeout_seconds.to_u64()),
+        "--max-filesize", decimal(limit), "--write-out", "%{http_code}",
+    ]
+    cmd.timeout_ns = (c.config.timeout_seconds.to_u64() + 1) * 1000000000
+    if parsed.host == "127.0.0.1" || parsed.host == "localhost" || parsed.host == "::1" || parsed.host == "[::1]" {
+        cmd.args.push("--noproxy")
+        cmd.args.push("*")
+    } else if c.config.proxy is .Some(proxy) {
+        cmd.args.push("--proxy")
+        cmd.args.push(proxy.clone())
+    }
+    add_header(mut cmd.args, "Accept", "application/json")?
+    add_header(mut cmd.args, "Accept-Language", c.config.language)?
+    add_header(mut cmd.args, "User-Agent", c.config.user_agent)?
+    if body_path is .Some(path) {
+        add_header(mut cmd.args, "Content-Type", "application/json")?
+        cmd.args.push("--data-binary")
+        cmd.args.push("@${path}")
+    }
+    for header in c.config.headers {
+        add_header(mut cmd.args, header.name, header.value)?
+    }
+    cmd.args.push("--url")
+    cmd.args.push(url.clone())
+
+    let attempt = 0u32
+    while true {
+        attempt += 1
+        let output = try { std.sys.run_bytes(cmd, limit + 3)? } catch {
+            _ => fail Error.Transport { message: "could not execute curl" },
+        }
+        let retry = false
+        if output.truncated {
+            fail Error.Transport { message: "HTTP response exceeded 16 MiB" }
+        } else if output.timed_out {
+            if attempt == c.config.attempts { fail Error.Transport { message: "HTTP request timed out" } }
+            retry = true
+        } else if output.status is .Code { code: 0 } {
+            let n = output.stdout.len()
+            if n < 3 { fail Error.Transport { message: "curl returned no HTTP status" } }
+            let status_text = try { output.stdout.to_str_range(n - 3, n)? } catch {
+                _ => fail Error.Transport { message: "curl returned an invalid HTTP status" },
+            }
+            let status = try { std.text.parse_u64(status_text)? } catch {
+                _ => fail Error.Transport { message: "curl returned an invalid HTTP status" },
+            }
+            if status > 999 { fail Error.Transport { message: "curl returned an invalid HTTP status" } }
+            if status >= 200 && status < 300 {
+                let response = parse_response(output.stdout[..n - 3])?
+                return move response
+            }
+            if attempt == c.config.attempts || !retryable_status(status.to_u16()) {
+                fail Error.Http { status: status.to_u16(), body: std.text.from_utf8_lossy(output.stdout[..n - 3]) }
+            }
+            retry = true
+        } else if output.status is .Code { code } {
+            if attempt < c.config.attempts && retryable_exit(code) { retry = true }
+        }
+        if !retry {
+            fail Error.Transport { message: std.text.from_utf8_lossy(output.stderr[..]) }
+        }
+        std.time.sleep(std.time.millis(500i64 << (attempt - 1).to_i64()))
+    }
+    fail Error.Transport { message: "HTTP request ended without a response" }
+}
+
+// Keep the original JSON bytes, including numeric spelling and unknown fields.
+pub struct Response {
+    pub json: str
+}
+
+pub fn Response.is_empty(response: Response) -> bool {
+    response.json.is_empty()
+}
+
+pub fn Response.document(response: Response) -> std.json.Doc from {} fails { Error } {
+    let doc = std.json.Doc.new()
+    if !response.json.is_empty() {
+        try { doc.parse_into(response.json)? } catch {
+            error => fail Error.InvalidJson { message: error.format() },
+        }
+    }
+    move doc
+}
+
+priv fn parse_response(bytes: [u8]) -> Response from {} fails { Error } {
+    let raw = try { std.bytes.to_str(bytes)? } catch {
+        _ => fail Error.InvalidJson { message: "HTTP response was not UTF-8" },
+    }
+    let response = Response { json: move raw }
+    response.document()?
+    move response
+}
+
+priv fn random_id() -> str needs { std.sys.Random } fails { Error } {
+    let id = try { std.Uuid.v4()? } catch {
+        _ => fail Error.Transport { message: "could not generate a request ID" },
+    }
+    id.text()
+}
+
+priv fn temp_input(prefix: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { Error } {
+    let id = random_id()?
+    let dir = std.path.join(std.sys.temp_dir(), "shazam-${prefix}-${id}")
+    try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch {
+        _ => fail Error.Transport { message: "could not create a private input directory" },
+    }
+    move dir
+}
+
+priv fn cleanup_input(dir: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.remove_tree(dir)? } catch {
+        _ => fail Error.Transport { message: "could not remove the private input directory" },
+    }
+}
+
+@derive(std.Json)
+priv struct SignaturePayload {
+    uri: str
+    samplems: u64
+}
+
+@derive(std.Json)
+priv struct RecognitionPayload {
+    timezone: str
+    signature: SignaturePayload
+    timestamp: i64
+    context: std.json.Value
+    geolocation: std.json.Value
+}
+
+
+pub fn Client.recognize_signature(c: Client, signature: Signature) -> Response from {}
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    let uri = signature.to_uri()?
+    let payload = RecognitionPayload {
+        timezone: c.config.timezone.clone(),
+        signature: SignaturePayload {
+            uri: move uri,
+            samplems: signature.number_samples.to_u64() * 1000 / signature.sample_rate.to_u64(),
+        },
+        timestamp: std.time.wall_ns() / 1000000,
+        context: std.json.object().finish(),
+        geolocation: std.json.object().finish(),
+    }
+    let url = if c.config.recognition_url is .Some(override_url) { override_url.clone() } else {
+        let id = random_id()?
+        let tag = random_id()?
+        let full = endpoint(c.config.discovery, [
+            "discovery", "v5", c.config.language.clone(), c.config.country.clone(),
+            "iphone", "-", "tag", move id, move tag,
+        ][..])?
+        full.push("?sync=true&webv3=true&sampling=true&connected=&shazamapiversion=v3&sharehub=true&hubv5minorversion=v5.1&hidelb=true&video=v3")
+        move full
+    }
+    let dir = temp_input("request")?
+    defer cleanup_input(dir)?
+    let path = std.path.join(dir, "body.json")
+    try { std.sys.write_text(path, std.json.encode(payload))? } catch {
+        _ => fail Error.Transport { message: "could not stage the recognition request" },
+    }
+    let response = request(c, url, .Some(move path))?
+    move response
+}
+
+priv fn decimal(value: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, value)
+    move out
+}
+
+
+priv fn push_query(mut url: str, key: str, value: str) {
+    url.push(if url.contains("?") { "&" } else { "?" })
+    std.url.push_query(mut url, key, value)
+}

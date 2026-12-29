@@ -1,0 +1,191 @@
+namespace shazam
+
+
+pub const URI_PREFIX: str = "data:audio/vnd.shazam.sig;base64,"
+priv const RATES: [u32; 6] = [8000, 11025, 16000, 32000, 44100, 48000]
+
+pub enum Error {
+    InvalidAudio
+    InvalidLimits
+    InvalidSignature
+    Checksum
+    InvalidRequest { message: str }
+    NotFound { message: str }
+    DecodeAudio { message: str }
+    Transport { message: str }
+    Http { status: u16, body: str }
+    InvalidJson { message: str }
+}
+
+@derive(Copy)
+pub struct Peak {
+    pub pass: u32
+    pub magnitude: u16
+    pub frequency_bin: u16
+}
+
+pub struct Band {
+    pub id: u32
+    pub peaks: Vec<Peak>
+}
+
+pub struct Signature {
+    pub sample_rate: u32
+    pub number_samples: u32
+    pub bands: Vec<Band>
+}
+
+pub fn Signature.duration_seconds(s: Signature) -> f64 {
+    s.number_samples.to_f64() / s.sample_rate.to_f64()
+}
+
+pub fn Signature.total_peaks(s: Signature) -> u64 {
+    let total = 0u64
+    for band in s.bands { total += band.peaks.len() }
+    total
+}
+
+priv fn word(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8u32)
+        | (bytes[at + 2].to_u32() << 16u32) | (bytes[at + 3].to_u32() << 24u32)
+}
+
+priv fn half_word(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8u16)
+}
+
+priv fn push_word(mut bytes: Vec<u8>, n: u32) {
+    for shift in [0u32, 8u32, 16u32, 24u32] {
+        bytes.push(((n >> shift) & 255u32).to_u8())
+    }
+}
+
+pub fn Signature.encode(s: Signature) -> Vec<u8> fails { Error } {
+    let rate_id = 0u32
+    for i in 0u64..6u64 {
+        if RATES[i] == s.sample_rate { rate_id = i.to_u32() + 1 }
+    }
+    if rate_id == 0 { fail Error.InvalidAudio }
+    let seen = 0u32
+    for band in s.bands {
+        if band.id > 3 || (seen & (1u32 << band.id)) != 0 { fail Error.InvalidSignature }
+        seen |= 1u32 << band.id
+    }
+    let body = Vec.new<u8>()
+    for id in 0u32..4u32 {
+        for band in s.bands {
+            if band.id != id { continue }
+            let records = Vec.new<u8>()
+            let previous = 0u32
+            for peak in band.peaks {
+                if peak.pass < previous { fail Error.InvalidSignature }
+                let delta = peak.pass - previous
+                if delta >= 255 {
+                    records.push(255)
+                    push_word(mut records, peak.pass)
+                    delta = 0
+                }
+                records.push(delta.to_u8())
+                records.push((peak.magnitude & 255u16).to_u8())
+                records.push((peak.magnitude >> 8u16).to_u8())
+                records.push((peak.frequency_bin & 255u16).to_u8())
+                records.push((peak.frequency_bin >> 8u16).to_u8())
+                previous = peak.pass
+            }
+            if records.len() > 0xffffffffu64 { fail Error.InvalidSignature }
+            push_word(mut body, 0x60030040u32 + id)
+            push_word(mut body, records.len().to_u32())
+            for byte in records { body.push(byte) }
+            while body.len() % 4 != 0 { body.push(0) }
+        }
+    }
+    let size = body.len() + 8
+    let count = s.number_samples.to_u64() + s.sample_rate.to_u64() * 24 / 100
+    if size > 0xffffffffu64 || count > 0xffffffffu64 { fail Error.InvalidSignature }
+    let binary = Vec.new<u8>()
+    for n in [0xcafe2580u32, 0, size.to_u32(), 0x94119c00, 0, 0, 0, rate_id << 27u32,
+        0, 0, count.to_u32(), 0x7c0000, 0x40000000, size.to_u32()] {
+        push_word(mut binary, n)
+    }
+    for byte in body { binary.push(byte) }
+    let crc = std.hash.crc32(binary[8..])
+    for i in 0u64..4u64 {
+        binary[i + 4] = ((crc >> (i.to_u32() * 8)) & 255u32).to_u8()
+    }
+    move binary
+}
+
+pub fn Signature.decode(bytes: [u8]) -> Signature fails { Error } {
+    if bytes.len() < 56 { fail Error.InvalidSignature }
+    if word(bytes, 4) != std.hash.crc32(bytes[8..]) { fail Error.Checksum }
+    if word(bytes, 0) != 0xcafe2580 || word(bytes, 12) != 0x94119c00
+        || word(bytes, 44) != 0x7c0000 || word(bytes, 48) != 0x40000000
+        || word(bytes, 8).to_u64() != bytes.len() - 48 || word(bytes, 52) != word(bytes, 8) {
+        fail Error.InvalidSignature
+    }
+    let rate_id = word(bytes, 28) >> 27u32
+    if rate_id < 1 || rate_id > 6 { fail Error.InvalidAudio }
+    let rate = RATES[(rate_id - 1).to_u64()]
+    let padding_samples = rate * 24 / 100
+    let count = word(bytes, 40)
+    if count < padding_samples { fail Error.InvalidSignature }
+    let bands = Vec.new<Band>()
+    let seen = 0u32
+    let at = 56u64
+    while at < bytes.len() {
+        if bytes.len() - at < 8 { fail Error.InvalidSignature }
+        let tag = word(bytes, at)
+        if tag < 0x60030040 || tag > 0x60030043 { fail Error.InvalidSignature }
+        let id = tag - 0x60030040
+        if seen & (1u32 << id) != 0 { fail Error.InvalidSignature }
+        seen |= 1u32 << id
+        let size = word(bytes, at + 4).to_u64()
+        at += 8
+        let end = at + size
+        let next = (end + 3) / 4 * 4
+        if next > bytes.len() { fail Error.InvalidSignature }
+        for pad in bytes[end..next] {
+            if pad != 0 { fail Error.InvalidSignature }
+        }
+        let pass = 0u32
+        let peaks = Vec.new<Peak>()
+        while at < end {
+            if end - at < 5 { fail Error.InvalidSignature }
+            let delta = bytes[at]
+            at += 1
+            if delta == 255 {
+                let absolute = word(bytes, at)
+                at += 4
+                if absolute < pass || at == end { fail Error.InvalidSignature }
+                pass = absolute
+                continue
+            }
+            if pass > 0xffffffffu32 - delta.to_u32() { fail Error.InvalidSignature }
+            pass += delta.to_u32()
+            peaks.push(Peak {
+                pass,
+                magnitude: half_word(bytes, at),
+                frequency_bin: half_word(bytes, at + 2),
+            })
+            at += 4
+        }
+        bands.push(Band { id, peaks: move peaks })
+        at = next
+    }
+    Signature { sample_rate: rate, number_samples: count - padding_samples, bands: move bands }
+}
+
+pub fn Signature.to_uri(s: Signature) -> str fails { Error } {
+    let bytes = s.encode()?
+    let uri = URI_PREFIX
+    std.enc.push_base64(mut uri, bytes[..], bytes.len(), .Standard)
+    move uri
+}
+
+pub fn Signature.from_uri(uri: str) -> Signature fails { Error } {
+    let raw = if uri.starts_with(URI_PREFIX) { uri[URI_PREFIX.len()..] } else { uri[..] }
+    let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(raw)[..], .Standard)? } catch {
+        _ => fail Error.InvalidSignature,
+    }
+    Signature.decode(bytes[..])?
+}

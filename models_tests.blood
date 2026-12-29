@@ -1,0 +1,15 @@
+namespace shazam
+
+test "track links use parsed provider hosts" {
+    let raw = "{\"track\":{\"key\":\"42\",\"artists\":[{\"id\":\"123\"}],\"images\":{\"coverart\":\"cover\"},\"hub\":{\"options\":[{\"actions\":[{\"uri\":\"https://music.apple.com.evil.example/wrong\"},{\"uri\":\"https://music.apple.com/us/album/sample?q=remove&i=23\"}]}],\"actions\":[{\"uri\":\"https://example.com/preview.mp3\"},{\"uri\":\"https://example.com/ringtone.m4r\"}],\"providers\":[{\"actions\":[{\"uri\":\"https://notspotify.com/skip\"},{\"uri\":\"https://open.spotify.com/track/sample\"},{\"uri\":\"spotify:search:sample\"}]}]},\"sections\":[{\"type\":\"VIDEO\",\"youtubeurl\":\"https://example.com/video\"}]}}"
+    let response = Response { json: move raw }
+    let .Some(track) = recognition_track(response.document()?) else { assert false; return }
+    assert track.artist_id == "123"
+    assert track.photo_url == "cover"
+    assert track.apple_music_url == "https://music.apple.com/us/album/sample?i=23"
+    assert track.ringtone == "https://example.com/ringtone.m4r"
+    assert track.spotify_url == "https://open.spotify.com/track/sample"
+    assert track.spotify_uri_query == "sample"
+    assert track.spotify_uri == "spotify:search:sample"
+    assert track.youtube_link == "https://example.com/video"
+}

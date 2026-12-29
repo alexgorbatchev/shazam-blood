@@ -1,0 +1,97 @@
+namespace shazam
+
+pub fn decode_pcm16le(bytes: [u8]) -> Vec<i16> from {} fails { Error } {
+    if bytes.len() % 2 != 0 { fail Error.InvalidAudio }
+    let samples = Vec.new<i16>()
+    for i in 0u64..bytes.len() / 2 {
+        let code = half_word(bytes, i * 2).to_i32()
+        samples.push((if code >= 32768 { code - 65536 } else { code }).to_i16())
+    }
+    move samples
+}
+
+pub fn signature_from_pcm(samples: [i16], sample_rate: u32, channels: u16) -> Option<Signature>
+    from {} fails { Error } {
+    if sample_rate == 0 || channels == 0 || samples.len() % channels.to_u64() != 0 {
+        fail Error.InvalidAudio
+    }
+    let frames = samples.len() / channels.to_u64()
+    let count = frames * 16000 / sample_rate.to_u64()
+    if count < 128 { return .None }
+    // Only normalize the excerpt used by recognition. Keep the reference's centered
+    // start policy for inputs longer than three default snippets.
+    let start = if count > 3 * 12 * 16000 { (count / 32000 - 6) * 16000 } else { 0u64 }
+    let end = start + 12 * 16000
+    let stop = if end < count { end } else { count }
+    let normalized = Vec.new<i16>()
+    for i in start..stop {
+        let position = i * sample_rate.to_u64()
+        let index = position / 16000
+        let current = mono_sample(samples, channels, index)
+        if position % 16000 == 0 || index + 1 == frames {
+            normalized.push(current.to_i16())
+        } else {
+            let next = mono_sample(samples, channels, index + 1)
+            let fraction = (position % 16000).to_f64() / 16000.0
+            normalized.push((current.to_f64() + (next - current).to_f64() * fraction).to_i16())
+        }
+    }
+    let generator = Generator.new()
+    generator.feed(normalized[..])
+    generator.next_signature()
+}
+
+priv fn mono_sample(samples: [i16], channels: u16, index: u64) -> i64 {
+    let offset = index * channels.to_u64()
+    let sum = 0i64
+    for channel in 0u64..channels.to_u64() {
+        sum += samples[offset + channel].to_i64()
+    }
+    sum / channels.to_i64()
+}
+
+pub fn Client.recognize_pcm(c: Client, samples: [i16], sample_rate: u32, channels: u16) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    if signature_from_pcm(samples, sample_rate, channels)? is .Some(signature) {
+        let response = c.recognize_signature(signature)?
+        return move response
+    }
+    let response = parse_response(std.bytes.of_str("{\"tagid\":\"\",\"matches\":[],\"track\":null}")[..])?
+    move response
+}
+
+pub fn Client.recognize_file(c: Client, path: str) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    if path.is_empty() { fail Error.InvalidAudio }
+    // Explicit file protocol treats even a leading dash or scheme-looking name as a filename.
+    let cmd = std.sys.command(c.config.ffmpeg)
+    cmd.args = [
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+        "-protocol_whitelist", "file,pipe", "-i", "file:${path}", "-map", "0:a:0",
+        "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1",
+    ]
+    cmd.timeout_ns = c.config.timeout_seconds.to_u64() * 1000000000
+    let output = try { std.sys.run_bytes(cmd, 64 * 1024 * 1024)? } catch {
+        _ => fail Error.DecodeAudio { message: "could not execute FFmpeg" },
+    }
+    if output.timed_out { fail Error.DecodeAudio { message: "FFmpeg decoding timed out" } }
+    if output.truncated { fail Error.DecodeAudio { message: "decoded audio exceeded 64 MiB" } }
+    if !(output.status is .Code { code: 0 }) {
+        fail Error.DecodeAudio { message: std.text.from_utf8_lossy(output.stderr[..]) }
+    }
+    let samples = decode_pcm16le(output.stdout[..])?
+    let response = c.recognize_pcm(samples[..], RATE, 1)?
+    move response
+}
+
+pub fn Client.recognize_bytes(c: Client, bytes: [u8]) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    let dir = temp_input("audio")?
+    defer cleanup_input(dir)?
+    let path = std.path.join(dir, "audio")
+    try { std.sys.Fs.write(path, bytes.to_vec())? } catch {
+        _ => fail Error.DecodeAudio { message: "could not stage input audio" },
+    }
+    let response = c.recognize_file(path)?
+    move response
+}

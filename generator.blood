@@ -1,0 +1,172 @@
+namespace shazam
+
+
+priv const FRAME: u64 = 128u64
+priv const FFT_SIZE: u64 = 2048u64
+priv const BINS: u64 = 1025u64
+priv const RING: u64 = 256u64
+priv const RATE: u32 = 16000u32
+priv const FREQUENCY_NEIGHBORS: [i64; 8] = [-10, -7, -4, -3, 1, 2, 5, 8]
+priv const TIME_NEIGHBORS: [i64; 14] = [-53, -45, 165, 172, 179, 186, 193, 200, 214, 221, 228, 235, 242, 249]
+
+pub struct Generator {
+    pending: Vec<i16>
+    offset: u64
+    window: Vec<f64>
+    max_seconds: f64
+    max_peaks: u64
+}
+
+priv struct Pipeline {
+    samples: Vec<f64>
+    position: u64
+    real: Vec<f32>
+    imag: Vec<f32>
+    spectra: Vec<f64>
+    spread: Vec<f64>
+    passes: u64
+}
+
+pub fn Generator.new() -> Generator {
+    let window = Vec.new<f64>()
+    for i in 0u64..FFT_SIZE {
+        window.push(0.5 * (1.0 - (6.283185307179586 * (i + 1).to_f64() / 2049.0).cos()))
+    }
+    Generator {
+        pending: Vec.new(),
+        offset: 0,
+        window: move window,
+        max_seconds: 12.0,
+        max_peaks: 255,
+    }
+}
+
+pub fn Generator.with_limits(max_seconds: f64, max_peaks: u64) -> Generator fails { Error } {
+    // The final full frame may cross the configured duration by up to 127 samples.
+    if !(max_seconds > 0.0 && max_seconds <= (0xffffffffu32 - 127).to_f64() / 16000.0)
+        || max_peaks == 0 {
+        fail Error.InvalidLimits
+    }
+    let g = Generator.new()
+    g.max_seconds = max_seconds
+    g.max_peaks = max_peaks
+    move g
+}
+
+pub fn Generator.feed(mut g: Generator, samples: [i16]) {
+    if g.offset > 0 {
+        g.pending = g.pending[g.offset..].to_vec()
+        g.offset = 0
+    }
+    for sample in samples { g.pending.push(sample) }
+}
+
+pub fn Generator.reset(mut g: Generator) {
+    g.pending.clear()
+    g.offset = 0
+}
+
+pub fn Generator.next_signature(mut g: Generator) -> Option<Signature> {
+    if g.pending.len() - g.offset < FRAME { return .None }
+    let pipeline = Pipeline {
+        samples: Vec.filled(FFT_SIZE, 0.0f64),
+        position: 0,
+        real: Vec.filled(FFT_SIZE, 0.0f32),
+        imag: Vec.filled(FFT_SIZE, 0.0f32),
+        spectra: Vec.filled(RING * BINS, 0.0f64),
+        spread: Vec.filled(RING * BINS, 0.0f64),
+        passes: 0,
+    }
+    let signature = Signature { sample_rate: RATE, number_samples: 0, bands: Vec.new() }
+    for id in 0u32..4u32 { signature.bands.push(Band { id, peaks: Vec.new() }) }
+    let total = 0u64
+    while g.pending.len() - g.offset >= FRAME
+        && signature.duration_seconds() < g.max_seconds && total < g.max_peaks {
+        for i in 0u64..FRAME {
+            pipeline.samples[pipeline.position] = g.pending[g.offset + i].to_f64()
+            pipeline.position = (pipeline.position + 1) % FFT_SIZE
+        }
+        g.offset += FRAME
+        signature.number_samples += FRAME.to_u32()
+        total += process_frame(mut pipeline, g.window[..], mut signature.bands)
+    }
+    // Keep the wire representation identical to the reference, which omits empty bands.
+    let bands = Vec.new<Band>()
+    for band in move signature.bands {
+        if band.peaks.len() > 0 { bands.push(move band) }
+    }
+    signature.bands = move bands
+    if g.offset == g.pending.len() { g.reset() }
+    .Some(move signature)
+}
+
+priv fn row(pass: u64, offset: i64) -> u64 {
+    ((pass % RING).to_i64() + offset + 256).to_u64() % RING * BINS
+}
+
+priv fn magnitude(power: f64) -> f64 {
+    power.max(1.0 / 64.0).ln() * 1477.3 + 6144.0
+}
+
+priv fn process_frame(mut p: Pipeline, window: [f64], mut bands: Vec<Band>) -> u64 {
+    for i in 0u64..FFT_SIZE {
+        p.real[i] = (p.samples[(p.position + i) % FFT_SIZE] * window[i]).to_f32()
+        p.imag[i] = 0.0
+    }
+    audio.fft_radix2_inplace(mut p.real, mut p.imag, FFT_SIZE)
+    let current = row(p.passes, 0)
+    for i in 0u64..BINS {
+        let re = p.real[i].to_f64()
+        let im = p.imag[i].to_f64()
+        p.spectra[current + i] = ((re * re + im * im) / 131072.0).max(1e-10)
+    }
+    let r1 = row(p.passes, -1)
+    let r2 = row(p.passes, -3)
+    let r3 = row(p.passes, -6)
+    for i in 0u64..BINS {
+        let power = p.spectra[current + i]
+        if i < 1022 {
+            power = power.max(p.spectra[current + i + 1]).max(p.spectra[current + i + 2])
+        }
+        p.spread[current + i] = power
+        p.spread[r1 + i] = p.spread[r1 + i].max(power)
+        p.spread[r2 + i] = p.spread[r2 + i].max(p.spread[r1 + i])
+        p.spread[r3 + i] = p.spread[r3 + i].max(p.spread[r2 + i])
+    }
+    p.passes += 1
+    if p.passes < 46 { return 0 }
+
+    let fft = row(p.passes, -46)
+    let spread = row(p.passes, -49)
+    let count = 0u64
+    for i in 10u64..1015u64 {
+        let peak = p.spectra[fft + i]
+        if peak < 1.0 / 64.0 || peak < p.spread[spread + i - 1] { continue }
+        let neighbor = 0.0f64
+        for offset in FREQUENCY_NEIGHBORS {
+            neighbor = neighbor.max(p.spread[spread + (i.to_i64() + offset).to_u64()])
+        }
+        if peak <= neighbor { continue }
+        for offset in TIME_NEIGHBORS {
+            neighbor = neighbor.max(p.spread[row(p.passes, offset) + i - 1])
+        }
+        if peak <= neighbor { continue }
+        let center = magnitude(peak)
+        let before = magnitude(p.spectra[fft + i - 1])
+        let after = magnitude(p.spectra[fft + i + 1])
+        let denominator = center * 2.0 - before - after
+        let correction = if denominator > 0.0 { (after - before) * 32.0 / denominator } else { 0.0 }
+        let bin = i.to_f64() * 64.0 + correction
+        let hz = bin * 16000.0 / 131072.0
+        if hz <= 250.0 || hz > 5500.0 { continue }
+        let id = if hz < 520.0 { 0u64 } else if hz < 1450.0 { 1 }
+            else if hz < 3500.0 { 2 } else { 3 }
+        bands[id].peaks.push(Peak {
+            pass: (p.passes - 46).to_u32(),
+            magnitude: center.max(0.0).to_u16(),
+            frequency_bin: bin.to_u16(),
+        })
+        count += 1
+    }
+    count
+}

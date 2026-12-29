@@ -1,0 +1,245 @@
+namespace shazam
+
+@derive(Copy)
+pub struct Pagination {
+    pub limit: u64 = 0
+    pub offset: u64 = 0
+}
+
+pub struct ArtistQuery {
+    pub views: Vec<str> = Vec.new()
+    pub extend: Vec<str> = Vec.new()
+}
+
+priv fn page_limit(p: Pagination, default_limit: u64) -> str {
+    decimal(if p.limit == 0 { default_limit } else { p.limit })
+}
+
+priv fn paginate(mut url: str, p: Pagination, default_limit: u64) {
+    push_query(mut url, "limit", page_limit(p, default_limit))
+    push_query(mut url, "offset", decimal(p.offset))
+}
+
+priv fn storefront(c: Client, collection: str, id: str) -> str fails { Error } {
+    endpoint(c.config.web, [
+        "services", "amapi", "v1", "catalog", c.config.country.clone(),
+        collection.clone(), id.clone(),
+    ][..])?
+}
+
+priv fn search(c: Client, term: str, p: Pagination, artist: bool) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let url = endpoint(c.config.web, [
+        "services", "search", if artist { "v4" } else { "v3" },
+        c.config.language.clone(), c.config.country.clone(), "web", "search",
+    ][..])?
+    push_query(mut url, if artist { "term" } else { "query" }, term)
+    push_query(mut url, if artist { "limit" } else { "numResults" }, page_limit(p, 10))
+    push_query(mut url, "offset", decimal(p.offset))
+    push_query(mut url, "types", if artist { "artists" } else { "songs" })
+    let response = request(c, url, .None)?
+    move response
+}
+
+pub fn Client.search_track(c: Client, term: str, p: Pagination) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let response = search(c, term, p, false)?
+    move response
+}
+
+pub fn Client.search_artist(c: Client, term: str, p: Pagination) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let response = search(c, term, p, true)?
+    move response
+}
+
+pub fn Client.track_about(c: Client, id: u64) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let url = endpoint(c.config.web, [
+        "discovery", "v5", c.config.language.clone(), c.config.country.clone(),
+        "web", "-", "track", decimal(id),
+    ][..])?
+    url.push("?shazamapiversion=v3&video=v3")
+    let response = request(c, url, .None)?
+    move response
+}
+
+priv fn join_values(values: [str]) -> str {
+    let out = ""
+    for i in 0u64..values.len() {
+        if i > 0 { out.push(",") }
+        out.push(values[i])
+    }
+    move out
+}
+
+pub fn Client.artist_about(c: Client, id: u64, query: ArtistQuery) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let url = storefront(c, "artists", decimal(id))?
+    if !query.views.is_empty() { push_query(mut url, "views", join_values(query.views[..])) }
+    if !query.extend.is_empty() { push_query(mut url, "extend", join_values(query.extend[..])) }
+    let response = request(c, url, .None)?
+    move response
+}
+
+pub fn Client.artist_albums(c: Client, id: u64, p: Pagination) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let url = storefront(c, "artists", decimal(id))?
+    url.push("/albums")
+    paginate(mut url, p, 10)
+    let response = request(c, url, .None)?
+    move response
+}
+
+pub fn Client.search_album(c: Client, id: u64) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let result = request(c, storefront(c, "albums", decimal(id))?, .None)?.document()?
+    if result.root().get("data") is .Some(data) {
+        if data.at(0) is .Some(first) {
+            let result = parse_response(first.raw_bytes())?
+            return move result
+        }
+    }
+    fail Error.NotFound { message: "album ${id}" }
+}
+
+pub fn Client.related_tracks(c: Client, id: u64, p: Pagination) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let url = endpoint(c.config.cdn, [
+        "shazam", "v3", c.config.language.clone(), c.config.country.clone(),
+        "web", "-", "tracks", "track-similarities-id-${id}",
+    ][..])?
+    push_query(mut url, "startFrom", decimal(p.offset))
+    push_query(mut url, "pageSize", page_limit(p, 20))
+    url.push("&connected=&channel=")
+    let response = request(c, url, .None)?
+    move response
+}
+
+pub fn Client.listening_counter(c: Client, id: u64) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let url = endpoint(c.config.web, ["services", "count", "v2", "web", "track", decimal(id)][..])?
+    let response = request(c, url, .None)?
+    move response
+}
+
+pub fn Client.listening_counter_many(c: Client, ids: [u64]) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if ids.is_empty() { fail Error.InvalidRequest { message: "track IDs must not be empty" } }
+    let url = endpoint(c.config.web, ["services", "count", "v2", "web", "track"][..])?
+    for id in ids { push_query(mut url, "id", decimal(id)) }
+    let response = request(c, url, .None)?
+    move response
+}
+
+pub fn Client.youtube_data(c: Client, url: str) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let response = request(c, url, .None)?
+    move response
+}
+
+pub fn Client.playlist_tracks(c: Client, id: str, p: Pagination, default_limit: u64) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let url = storefront(c, "playlists", id)?
+    url.push("/tracks")
+    paginate(mut url, p, default_limit)
+    push_query(mut url, "l", c.config.language)
+    push_query(mut url, "relate[songs]", "artists,music-videos")
+    let response = request(c, url, .None)?
+    move response
+}
+
+pub fn Client.set_locations_url(mut c: Client, move url: str) {
+    c.config.locations_url = .Some(move url)
+    c.locations_cache = .None
+}
+
+pub fn Client.locations(mut c: Client) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let now = std.perf.now_ns()
+    if c.locations_cache is .Some(cached) {
+        if now - c.locations_cached_at < c.config.locations_ttl_seconds.to_u64() * 1000000000 {
+            let response = parse_response(std.bytes.of_str(cached)[..])?
+            return move response
+        }
+    }
+    let url = if c.config.locations_url is .Some(custom) { custom.clone() } else {
+        endpoint(c.config.web, ["services", "charts", "locations"][..])?
+    }
+    let doc = request(c, url, .None)?
+    if !doc.is_empty() {
+        c.locations_cache = .Some(doc.json.clone())
+        c.locations_cached_at = std.perf.now_ns()
+    }
+    move doc
+}
+
+pub struct Chart {
+    pub country: Option<str> = .None
+    pub city: Option<str> = .None
+    pub genre: Option<str> = .None
+}
+
+priv fn text_field(node: std.json.DocNode, key: str) -> str from {} {
+    if node.get(key) is .Some(field) { return field.as_str() ?? "" }
+    ""
+}
+
+priv fn find_location(list: std.json.DocNode, wanted: str, key: str, alternate: str)
+    -> Option<std.json.DocNode> from { list } {
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        if std.text.eq_ignore_ascii_case(text_field(item, key), wanted)
+            || (!alternate.is_empty() && std.text.eq_ignore_ascii_case(text_field(item, alternate), wanted)) {
+            return .Some(item)
+        }
+    }
+    .None
+}
+
+pub fn Client.chart_playlist(mut c: Client, chart: Chart) -> str
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if chart.city is .Some(_) && chart.genre is .Some(_) {
+        fail Error.InvalidRequest { message: "choose a city or a genre" }
+    }
+    let doc = c.locations()?.document()?
+    if doc.is_empty() { fail Error.NotFound { message: "chart locations" } }
+    let root = doc.root()
+    let location = if chart.country is .Some(country) {
+        let .Some(countries) = root.get("countries") else { fail Error.NotFound { message: "countries" } }
+        let .Some(found) = find_location(countries, country, "id", "") else {
+            fail Error.NotFound { message: "country ${country}" }
+        }
+        found
+    } else {
+        let .Some(global) = root.get("global") else { fail Error.NotFound { message: "global chart" } }
+        global
+    }
+    let entry = if chart.city is .Some(city) {
+        let .Some(cities) = location.get("cities") else { fail Error.NotFound { message: "chart cities" } }
+        let .Some(found) = find_location(cities, city, "name", "") else {
+            fail Error.NotFound { message: "city ${city}" }
+        }
+        found
+    } else if chart.genre is .Some(genre) {
+        let .Some(genres) = location.get("genres") else { fail Error.NotFound { message: "chart genres" } }
+        let .Some(found) = find_location(genres, genre, "name", "urlName") else {
+            fail Error.NotFound { message: "genre ${genre}" }
+        }
+        found
+    } else if chart.country is .None {
+        let .Some(top) = location.get("top") else { fail Error.NotFound { message: "global top chart" } }
+        top
+    } else { location }
+    let id = text_field(entry, "listid")
+    if id.is_empty() { fail Error.NotFound { message: "chart playlist ID" } }
+    move id
+}
+
+pub fn Client.chart_tracks(mut c: Client, chart: Chart, p: Pagination) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let id = c.chart_playlist(chart)?
+    let limit = if chart.country is .None && chart.genre is .Some(_) { 100u64 } else { 200u64 }
+    let response = c.playlist_tracks(id, p, limit)?
+    move response
+}

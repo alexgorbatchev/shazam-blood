@@ -1,0 +1,74 @@
+namespace shazam
+
+test "local HTTP recognition and catalog" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("python3")
+        cmd.args = ["tests/http_fixture.py"]
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        })?
+        defer std.sys.IoChild.abort(move child)
+        let port = std.bytes.Bytes.new()
+        let read = child.read_stdout_within(mut port, 5000000000)?
+        assert read > 0
+        let base = "http://127.0.0.1:${std.text.trim(port.to_str()?)}"
+        let client = Client.new(Config {
+            recognition_url: .Some("${base}/recognize"),
+            locations_url: .Some("${base}/locations"),
+            web: base.clone(),
+            cdn: base.clone(),
+            timeout_seconds: 2,
+            attempts: 2,
+            headers: [Header { name: "X-Fixture", value: "test" }],
+        })?
+        let too_short = client.recognize_pcm([0i16; 64][..], 16000, 1)?
+        assert recognition_track(too_short.document()?) is .None
+        let pcm = Vec.filled(16000, 0i16)
+        let recognized = client.recognize_pcm(pcm[..], 16000, 1)?
+        let .Some(track) = recognition_track(recognized.document()?) else { assert false; return }
+        assert track.title == "Fixture"
+        assert track.subtitle == "Synth"
+        assert track.shazam_url == "https://www.shazam.com/track/42"
+        assert recognized.json.contains("9007199254740993")
+
+        // One second of silence in a synthetic PCM WAV verifies the actual decoder subprocess.
+        let wav = std.enc.base64_decode_vec(std.bytes.of_str("UklGRqR9AABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQB9AAA=")[..], .Standard)?
+        for _ in 0u64..32000 { wav.push(0) }
+        let decoded = client.recognize_bytes(wav[..])?
+        assert recognition_track(decoded.document()?) is .Some(_)
+
+        let songs = client.search_track("a & b/é", Pagination { offset: 4 })?
+        assert text_field(songs.document()?.root(), "path") == "/services/search/v3/en-US/GB/web/search"
+        let song_bytes = std.bytes.of_str(songs.json)
+        let query = std.json.Cursor.new(song_bytes[..]).field("query")?
+        assert query.field("query")?.index(0)?.as_str()? == "a & b/é"
+        assert query.field("numResults")?.index(0)?.as_str()? == "10"
+        assert client.search_artist("a/b", Pagination { limit: 3 })?.json.contains("/services/search/v4/")
+        assert client.track_about(42)?.json.contains("/web/-/track/42")
+        assert client.artist_about(42, ArtistQuery { views: ["featured", "singles"], extend: ["url"] })?.json.contains("featured,singles")
+        assert client.artist_albums(42, Pagination {})?.json.contains("/artists/42/albums")
+        assert client.search_album(42)?.json.contains("unmodeled")
+        assert client.related_tracks(42, Pagination {})?.json.contains("track-similarities-id-42")
+        assert client.listening_counter(42)?.json.contains("/services/count/v2/web/track/42")
+        assert client.listening_counter_many([42u64, 43u64][..])?.json.contains("43")
+        assert client.chart_playlist(Chart {})? == "world"
+        assert client.chart_playlist(Chart { country: .Some("gb") })? == "country"
+        assert client.chart_playlist(Chart { country: .Some("gb"), city: .Some("LONDON") })? == "city"
+        assert client.chart_playlist(Chart { country: .Some("GB"), genre: .Some("electronic") })? == "country-genre"
+        assert client.chart_tracks(Chart { genre: .Some("ELECTRONICA") }, Pagination {})?.json.contains("/global-genre/tracks")
+        assert std.json.Cursor.new(client.locations()?.document()?.raw()).u64_or("hits", 0)? == 1
+        client.set_locations_url("${base}/other-locations")
+        assert std.json.Cursor.new(client.locations()?.document()?.raw()).u64_or("hits", 0)? == 2
+        assert client.youtube_data("${base}/empty")?.is_empty()
+        let missing = try { client.youtube_data("${base}/missing")?; false } catch {
+            Error.Http { status, body } => status == 404 && body.contains("missing"),
+            error => fail error,
+        }
+        assert missing
+        let invalid = try { client.youtube_data("${base}/bad-json")?; false } catch {
+            Error.InvalidJson { .. } => true,
+            error => fail error,
+        }
+        assert invalid
+    }
+}
