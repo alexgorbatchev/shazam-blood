@@ -35,14 +35,17 @@ The caller of recognition supplies `std.sys.Process`, `std.sys.Clock`, `std.sys.
 
 Pass an open POSIX file or pipe descriptor as the reader. The call reads from its
 current position to EOF and leaves it open. Give the call exclusive access to
-the read position until it returns.
+the read position until it returns. The reader also uses `std.sys.Poll`, supplied by
+`std.sys.Host` in the example below.
 
 ```blood
-let cancel = std.tasks.CancelSource.new()
-defer std.tasks.CancelSource.close(move cancel)
-let reader = std.sys.Fs.open(path, .Read)?
-defer std.sys.Fs.close_quiet(move reader)
-let response = client.recognize_reader(reader, cancel)?
+provide { std.sys.Host } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let reader = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move reader)
+    let response = client.recognize_reader(reader, cancel)?
+}
 ```
 
 The reader stages up to 64 MiB of encoded bytes in a private temporary file,

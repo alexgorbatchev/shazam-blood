@@ -5,7 +5,7 @@ priv const MAX_READER_BYTES: u64 = 64 * 1024 * 1024
 /// Recognize encoded audio from a borrowed POSIX file or pipe descriptor at its current position.
 /// A single reader must own the descriptor's read position for the duration of the call.
 pub fn Client.recognize_reader(c: Client, reader: std.os.Fd, cancel: std.tasks.CancelSource)
-    -> Response from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    -> Response from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Poll } fails { Error } {
     let cancellation: Option<view std.tasks.CancelSource> = .Some(cancel)
     check_cancel(cancellation)?
     let dir = temp_input("audio")?
@@ -16,12 +16,12 @@ pub fn Client.recognize_reader(c: Client, reader: std.os.Fd, cancel: std.tasks.C
 }
 
 priv fn stage_reader(reader: std.os.Fd, path: str, timeout_seconds: u32, limit: u64,
-    cancel: Option<view std.tasks.CancelSource>) needs { std.sys.Fs } fails { Error } {
+    cancel: Option<view std.tasks.CancelSource>) needs { std.sys.Fs, std.sys.Poll } fails { Error } {
     if std.sys.Fs.native_fd(reader) is .None {
         fail Error.InvalidRequest { message: "recognize_reader requires a native input descriptor" }
     }
     try {
-        provide { std.sys.Poll.Live } { stage_input(reader, path, timeout_seconds, limit, cancel)? }
+        stage_input(reader, path, timeout_seconds, limit, cancel)?
     } catch {
         std.sys.IoError { .. } => fail Error.DecodeAudio { message: "could not read or stage input audio" },
         _ => ?,
