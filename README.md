@@ -1,6 +1,6 @@
 # shazam-blood
 
-Shazam audio signatures, recognition and catalog access for Blood 0.0.25. The fingerprint pipeline runs in Blood with the first-party `audio` FFT. FFmpeg decodes encoded audio. Curl performs HTTP over its configured TLS backend and trust store, with certificate verification enabled.
+Shazam audio signatures, recognition and catalog access for Blood 0.0.26. The fingerprint pipeline runs in Blood with the first-party `audio` FFT. FFmpeg decodes encoded audio. Curl performs HTTP over its configured TLS backend and trust store, with certificate verification enabled.
 
 ## Install
 
@@ -77,7 +77,7 @@ The client is synchronous. Each subprocess is time-bounded. HTTP defaults to fiv
 
 ## Develop
 
-Install Blood 0.0.25, Clang, curl, FFmpeg, Python 3, and just. Run `just setup`, then `just check`. Tests use generated PCM and WAV, a Go-derived signature golden, and a loopback-only HTTP fixture. Blood 0.0.25 does not expose line or function coverage in its test runner.
+Install Blood 0.0.26, Clang, curl, FFmpeg, Python 3, and just. Run `just setup`, then `just check`. Tests use generated PCM and WAV, a Go-derived signature golden, and a loopback-only HTTP fixture. Blood 0.0.26 does not expose line or function coverage in its test runner.
 
 ## License
 

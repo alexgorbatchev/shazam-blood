@@ -2,5 +2,5 @@ Package {
     name: "shazam"
     caps: [.Process, .Clock, .Random, .Fs, .Env]
     test_caps: [.Process, .Clock, .Random, .Fs, .Env, .Net, .Scheduler]
-    deps: [Dep { name: "audio", source: .Blood, caps: [.Fs] }]
+    deps: [Dep { name: "audio", source: .Blood }]
 }
