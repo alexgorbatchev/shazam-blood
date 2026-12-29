@@ -277,3 +277,112 @@ test "cancellable process capture enforces its output limit" {
         assert cancelled
     }
 }
+
+priv fn start_related_fixture(marker: str) -> std.sys.IoChild
+    from {} needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("python3")
+    cmd.args = ["tests/http_fixture.py", marker.clone()]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+}
+
+test "related tracks preserve the request and response on both APIs" {
+    provide { std.sys.Host } {
+        let dir = temp_input("related-request")?
+        defer cleanup_input(dir)?
+        let marker = std.path.join(dir, "started")
+        let child = start_related_fixture(marker)?
+        defer std.sys.IoChild.abort(move child)
+        let port = std.bytes.Bytes.new()
+        assert child.read_stdout_within(mut port, 5000000000)? > 0
+        let base = "http://127.0.0.1:${std.text.trim(port.to_str()?)}"
+        let client = Client.new(Config {
+            cdn: base.clone(), timeout_seconds: 3, attempts: 2,
+            user_agent: "related fixture",
+            headers: [Header { name: "X-Fixture", value: "test" }],
+        })?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let page = Pagination { limit: 7, offset: 4 }
+        let expected = client.related_tracks(42, page)?
+        let actual = client.related_tracks_cancellable(42, page, cancel)?
+        assert actual.json == expected.json
+        assert actual.json.contains("9007199254740993")
+        let bytes = std.bytes.of_str(actual.json)
+        let response = std.json.Cursor.new(bytes[..])
+        let query = response.field("query")?
+        assert query.field("startFrom")?.index(0)?.as_str()? == "4"
+        assert query.field("pageSize")?.index(0)?.as_str()? == "7"
+        assert query.field("connected")?.index(0)?.as_str()? == ""
+        assert query.field("channel")?.index(0)?.as_str()? == ""
+        assert response.field("accept")?.as_str()? == "application/json"
+        assert response.field("language")?.as_str()? == "en-US"
+        assert response.field("user_agent")?.as_str()? == "related fixture"
+        assert response.field("fixture")?.as_str()? == "test"
+        let defaults = client.related_tracks_cancellable(42, Pagination {}, cancel)?
+        assert defaults.json.contains("\"pageSize\": [\"20\"]")
+
+        let missing = try client.related_tracks_cancellable(404, page, cancel)
+        assert missing is .Err(Error.Http { status: 404, body: "{\"message\": \"missing related tracks\"}" })
+        let redirect = try client.related_tracks_cancellable(302, page, cancel)
+        assert redirect is .Err(Error.Http { status: 302, body: "" })
+        let oversized = try client.related_tracks_cancellable(413, page, cancel)
+        assert oversized is .Err(Error.Transport { .. })
+    }
+}
+
+test "related tracks cancellation disconnects a stalled request and prevents retries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = temp_input("cancel-related")?
+        defer cleanup_input(dir)?
+        let marker = std.path.join(dir, "started")
+        let child = start_related_fixture(marker)?
+        defer std.sys.IoChild.abort(move child)
+        let port = std.bytes.Bytes.new()
+        assert child.read_stdout_within(mut port, 5000000000)? > 0
+        let base = "http://127.0.0.1:${std.text.trim(port.to_str()?)}"
+        let client = Client.new(Config { cdn: base.clone(), timeout_seconds: 8, attempts: 2 })?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        scope {
+            let stop = fork { stop_when_started(marker, cancel)? }
+            let start = std.perf.now_ns()
+            let result = try client.related_tracks_cancellable(900, Pagination {}, cancel)
+            let elapsed = std.perf.now_ns() - start
+            assert std.tasks.Task.join(move stop)?
+            assert elapsed < 1500000000
+            assert result is .Err(Error.Cancelled {})
+        }
+        let event = std.bytes.Bytes.new()
+        assert child.read_stdout_within(mut event, 1000000000)? > 0
+        assert std.text.trim(event.to_str()?) == "closed"
+
+        std.sys.Fs.remove(marker)?
+        let pre_cancelled = try client.related_tracks_cancellable(900, Pagination {}, cancel)
+        assert pre_cancelled is .Err(Error.Cancelled {})
+        assert !std.sys.Fs.exists(marker)?
+
+        let retry_cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move retry_cancel)
+        scope {
+            let stop = fork { stop_when_started(marker, retry_cancel)? }
+            let start = std.perf.now_ns()
+            let result = try client.related_tracks_cancellable(901, Pagination {}, retry_cancel)
+            let elapsed = std.perf.now_ns() - start
+            assert std.tasks.Task.join(move stop)?
+            assert result is .Err(Error.Cancelled {})
+            assert elapsed < 500000000
+        }
+        // Wait for any retry notification past the first retry boundary.
+        event.clear()
+        let no_retry = try {
+            child.read_stdout_within(mut event, 600000000)?
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => true,
+            _ => ?,
+        }
+        assert no_retry
+    }
+}

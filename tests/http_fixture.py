@@ -6,6 +6,7 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from select import select
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -71,9 +72,50 @@ class Fixture(BaseHTTPRequestHandler):
             compressed=True,
         )
 
+    def related(self, track, query):
+        if track == "900":
+            self.marker.touch()
+            readable, _, _ = select([self.connection], [], [], 2)
+            if not readable:
+                return self.reply(200, {"tracks": []})
+            if self.connection.recv(1) == b"":
+                print("closed", flush=True)
+            return
+        if track == "901":
+            if self.marker.exists():
+                print("retried", flush=True)
+                return self.reply(400, {"message": "unexpected retry"})
+            self.reply(503, {"retry": True})
+            self.marker.touch()
+            return
+        if track == "404":
+            return self.reply(404, {"message": "missing related tracks"})
+        if track == "302":
+            self.send_response(302)
+            self.send_header("Location", "/empty")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if track == "413":
+            self.send_response(200)
+            self.send_header("Content-Length", str(16 * 1024 * 1024 + 1))
+            self.end_headers()
+            return
+        return self.reply(200, {
+            "query": query,
+            "accept": self.headers["Accept"],
+            "language": self.headers["Accept-Language"],
+            "user_agent": self.headers["User-Agent"],
+            "fixture": self.headers["X-Fixture"],
+            "unknown": 9007199254740993,
+        }, compressed=True)
+
     def do_GET(self):
         url = urlsplit(self.path)
         query = parse_qs(url.query, keep_blank_values=True)
+        related_prefix = "/shazam/v3/en-US/GB/web/-/tracks/track-similarities-id-"
+        if self.marker is not None and url.path.startswith(related_prefix):
+            return self.related(url.path.removeprefix(related_prefix), query)
         if url.path in ("/locations", "/other-locations"):
             Fixture.location_hits += 1
             return self.reply(200, {

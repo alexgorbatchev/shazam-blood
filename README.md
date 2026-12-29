@@ -59,10 +59,10 @@ HTTP subprocess waits, and retry delays check cancellation at intervals of up
 to 20 ms while waiting. Cancellation returns `Error.Cancelled` and stops any
 active subprocess group. Local file reads and writes check between operations,
 and PCM fingerprint generation checks at stage boundaries. The
-`signature_file_cancellable` and `recognize_{file,bytes,pcm,signature}_cancellable`
-methods take the same source as their last argument. Cancellable subprocess
-calls discard stderr to keep streaming capture bounded, and return a stage
-error on subprocess failure.
+`signature_file_cancellable`, `recognize_{file,bytes,pcm,signature}_cancellable`,
+and `related_tracks_cancellable(id, pagination, cancel)` methods take the same
+source as their last argument. Cancellable subprocess calls discard stderr to
+keep streaming capture bounded and return a stage error on subprocess failure.
 
 ## API
 

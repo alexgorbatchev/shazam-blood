@@ -105,6 +105,17 @@ pub fn Client.search_album(c: Client, id: u64) -> Response
 
 pub fn Client.related_tracks(c: Client, id: u64, p: Pagination) -> Response
     from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    related_tracks(c, id, p, .None)?
+}
+
+pub fn Client.related_tracks_cancellable(c: Client, id: u64, p: Pagination, cancel: std.tasks.CancelSource)
+    -> Response from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    related_tracks(c, id, p, .Some(cancel))?
+}
+
+priv fn related_tracks(c: Client, id: u64, p: Pagination, cancel: Option<view std.tasks.CancelSource>)
+    -> Response from {} needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    check_cancel(cancel)?
     let url = endpoint(c.config.cdn, [
         "shazam", "v3", c.config.language.clone(), c.config.country.clone(),
         "web", "-", "tracks", "track-similarities-id-${id}",
@@ -112,7 +123,7 @@ pub fn Client.related_tracks(c: Client, id: u64, p: Pagination) -> Response
     push_query(mut url, "startFrom", decimal(p.offset))
     push_query(mut url, "pageSize", page_limit(p, 20))
     url.push("&connected=&channel=")
-    let response = request(c, url, .None)?
+    let response = request(c, url, .None, cancel)?
     move response
 }
 
