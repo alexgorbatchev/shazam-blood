@@ -36,6 +36,13 @@ test "local HTTP recognition and catalog" {
         for _ in 0u64..32000 { wav.push(0) }
         let decoded = client.recognize_bytes(wav[..])?
         assert recognition_track(decoded.document()?) is .Some(_)
+        let dir = temp_input("signature-file")?
+        defer cleanup_input(dir)?
+        let path = std.path.join(dir, "local audio.wav")
+        std.sys.Fs.write(path, wav)?
+        let .Some(signature) = client.signature_file(path)? else { assert false; return }
+        let .Some(expected) = signature_from_pcm(pcm[..], 16000, 1)? else { assert false; return }
+        assert signature.to_uri()? == expected.to_uri()?
 
         let songs = client.search_track("a & b/é", Pagination { offset: 4 })?
         assert text_field(songs.document()?.root(), "path") == "/services/search/v3/en-US/GB/web/search"

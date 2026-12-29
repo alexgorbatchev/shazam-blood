@@ -60,8 +60,8 @@ pub fn Client.recognize_pcm(c: Client, samples: [i16], sample_rate: u32, channel
     move response
 }
 
-pub fn Client.recognize_file(c: Client, path: str) -> Response
-    from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+priv fn Client.decode_file(c: Client, path: str) -> Vec<i16>
+    from {} needs { std.sys.Process } fails { Error } {
     if path.is_empty() { fail Error.InvalidAudio }
     // Explicit file protocol treats even a leading dash or scheme-looking name as a filename.
     let cmd = std.sys.command(c.config.ffmpeg)
@@ -79,7 +79,19 @@ pub fn Client.recognize_file(c: Client, path: str) -> Response
     if !(output.status is .Code { code: 0 }) {
         fail Error.DecodeAudio { message: std.text.from_utf8_lossy(output.stderr[..]) }
     }
-    let samples = decode_pcm16le(output.stdout[..])?
+    decode_pcm16le(output.stdout[..])?
+}
+
+/// Generate a recognition signature from a local audio file without contacting Shazam.
+pub fn Client.signature_file(c: Client, path: str) -> Option<Signature>
+    from {} needs { std.sys.Process } fails { Error } {
+    let samples = c.decode_file(path)?
+    signature_from_pcm(samples[..], RATE, 1)?
+}
+
+pub fn Client.recognize_file(c: Client, path: str) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    let samples = c.decode_file(path)?
     let response = c.recognize_pcm(samples[..], RATE, 1)?
     move response
 }

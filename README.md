@@ -34,6 +34,7 @@ The caller of recognition supplies `std.sys.Process`, `std.sys.Clock`, `std.sys.
 ## API
 
 - `Generator` consumes incremental mono signed 16-bit PCM at 16 kHz. `Signature` supports binary and data URI encoding and decoding. `signature_from_pcm` normalizes sample rate and downmixes interleaved PCM before taking the recognition excerpt.
+- `Client.signature_file` decodes a local file with FFmpeg and generates its recognition signature without an HTTP request. It returns `.None` when fewer than 128 normalized samples are available.
 - `Client.recognize_file`, `recognize_bytes`, `recognize_pcm`, and `recognize_signature` return a `Response`. PCM shorter than 128 normalized samples yields a no-match response without an HTTP request.
 - `search_track`, `search_artist`, `track_about`, `artist_about`, `artist_albums`, `search_album`, `related_tracks`, `listening_counter`, `listening_counter_many`, and `youtube_data` provide catalog access.
 - `locations` caches chart metadata per client. `chart_playlist`, `chart_tracks`, and `playlist_tracks` support world, country, city, and genre charts.
