@@ -97,8 +97,10 @@ priv fn retryable_exit(code: u8) -> bool {
         || code == 52 || code == 55 || code == 56 || code == 92
 }
 
-priv fn request(c: Client, url: str, body_path: Option<str>) -> Response from {}
+priv fn request(c: Client, url: str, body_path: Option<str>,
+    cancel: Option<view std.tasks.CancelSource> = .None) -> Response from {}
     needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    check_cancel(cancel)?
     let parsed = parse_http(url)?
     let limit = 16u64 * 1024 * 1024
     let cmd = std.sys.command(c.config.curl)
@@ -133,8 +135,9 @@ priv fn request(c: Client, url: str, body_path: Option<str>) -> Response from {}
     let attempt = 0u32
     while true {
         attempt += 1
-        let output = try { std.sys.run_bytes(cmd, limit + 3)? } catch {
-            _ => fail Error.Transport { message: "could not execute curl" },
+        let output = try { capture(cmd, limit + 3, cancel)? } catch {
+            std.sys.IoError { .. } => fail Error.Transport { message: "could not execute curl" },
+            _ => ?,
         }
         let retry = false
         if output.truncated {
@@ -164,9 +167,12 @@ priv fn request(c: Client, url: str, body_path: Option<str>) -> Response from {}
             if attempt < c.config.attempts && retryable_exit(code) { retry = true }
         }
         if !retry {
-            fail Error.Transport { message: std.text.from_utf8_lossy(output.stderr[..]) }
+            let message = if cancel.is_some() { "curl request failed" } else {
+                std.text.from_utf8_lossy(output.stderr[..])
+            }
+            fail Error.Transport { message: move message }
         }
-        std.time.sleep(std.time.millis(500i64 << (attempt - 1).to_i64()))
+        retry_pause(cancel, 500i64 << (attempt - 1).to_i64())?
     }
     fail Error.Transport { message: "HTTP request ended without a response" }
 }
@@ -240,6 +246,17 @@ priv struct RecognitionPayload {
 
 pub fn Client.recognize_signature(c: Client, signature: Signature) -> Response from {}
     needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    recognize_signature(c, signature, .None)?
+}
+
+pub fn Client.recognize_signature_cancellable(c: Client, signature: Signature, cancel: std.tasks.CancelSource)
+    -> Response from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    recognize_signature(c, signature, .Some(cancel))?
+}
+
+priv fn recognize_signature(c: Client, signature: Signature, cancel: Option<view std.tasks.CancelSource>)
+    -> Response from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    check_cancel(cancel)?
     let uri = signature.to_uri()?
     let payload = RecognitionPayload {
         timezone: c.config.timezone.clone(),
@@ -267,7 +284,7 @@ pub fn Client.recognize_signature(c: Client, signature: Signature) -> Response f
     try { std.sys.write_text(path, std.json.encode(payload))? } catch {
         _ => fail Error.Transport { message: "could not stage the recognition request" },
     }
-    let response = request(c, url, .Some(move path))?
+    let response = request(c, url, .Some(move path), cancel)?
     move response
 }
 

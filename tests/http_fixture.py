@@ -2,11 +2,15 @@
 
 import gzip
 import json
+import sys
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 
 class Fixture(BaseHTTPRequestHandler):
+    marker = Path(sys.argv[1]) if len(sys.argv) > 1 else None
     first_post = None
     location_hits = 0
 
@@ -26,6 +30,16 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/delayed":
+            self.marker.touch()
+            time.sleep(8)
+            return self.reply(200, {"matches": []})
+        if self.path == "/retry":
+            if self.marker.exists():
+                return self.reply(400, {"message": "unexpected retry"})
+            self.reply(503, {"retry": True})
+            self.marker.touch()
+            return
         signature = data["signature"]
         expected_headers = (
             self.headers["Accept-Language"] == "en-US"

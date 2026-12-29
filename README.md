@@ -31,6 +31,36 @@ if shazam.recognition_track(response.document()?) is .Some(track) {
 
 The caller of recognition supplies `std.sys.Process`, `std.sys.Clock`, `std.sys.Random`, `std.sys.Fs`, and `std.sys.Env`. Catalog calls require `Process` and `Clock`. Configure endpoints, executable paths, proxy, request headers, and per-attempt timeout through `Config`.
 
+## Recognize from a reader or cancel a call
+
+Pass an open POSIX file or pipe descriptor as the reader. The call reads from its
+current position to EOF and leaves it open. Give the call exclusive access to
+the read position until it returns.
+
+```blood
+let cancel = std.tasks.CancelSource.new()
+defer std.tasks.CancelSource.close(move cancel)
+let reader = std.sys.Fs.open(path, .Read)?
+defer std.sys.Fs.close_quiet(move reader)
+let response = client.recognize_reader(reader, cancel)?
+```
+
+The reader stages up to 64 MiB of encoded bytes in a private temporary file,
+using chunks of at most 64 KiB. That makes the input seekable for FFmpeg and
+bounds staging memory independently of input size. Reading to EOF has its own
+`Config.timeout_seconds` budget, followed by the normal decode and request
+budgets. The staged file is removed when the call returns.
+
+A caller in another task can call `cancel.cancel()`. Reader staging, decoder and
+HTTP subprocess waits, and retry delays check cancellation at intervals of up
+to 20 ms while waiting. Cancellation returns `Error.Cancelled` and stops any
+active subprocess group. Local file reads and writes check between operations,
+and PCM fingerprint generation checks at stage boundaries. The
+`signature_file_cancellable` and `recognize_{file,bytes,pcm,signature}_cancellable`
+methods take the same source as their last argument. Cancellable subprocess
+calls discard stderr to keep streaming capture bounded, and return a stage
+error on subprocess failure.
+
 ## API
 
 - `Generator` consumes incremental mono signed 16-bit PCM at 16 kHz. `Signature` supports binary and data URI encoding and decoding. `signature_from_pcm` normalizes sample rate and downmixes interleaved PCM before taking the recognition excerpt.
@@ -44,7 +74,7 @@ The client is synchronous. Each subprocess is time-bounded. HTTP defaults to fiv
 
 ## Develop
 
-Install Blood 0.0.25, Clang, curl, FFmpeg, Python 3, and just. Run `just setup`, then `just check`. Tests use generated PCM and WAV, a Go-derived signature golden, and a loopback-only HTTP fixture.
+Install Blood 0.0.25, Clang, curl, FFmpeg, Python 3, and just. Run `just setup`, then `just check`. Tests use generated PCM and WAV, a Go-derived signature golden, and a loopback-only HTTP fixture. Blood 0.0.25 does not expose line or function coverage in its test runner.
 
 ## License
 

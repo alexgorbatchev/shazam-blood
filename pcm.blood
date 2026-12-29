@@ -52,15 +52,30 @@ priv fn mono_sample(samples: [i16], channels: u16, index: u64) -> i64 {
 
 pub fn Client.recognize_pcm(c: Client, samples: [i16], sample_rate: u32, channels: u16) -> Response
     from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
-    if signature_from_pcm(samples, sample_rate, channels)? is .Some(signature) {
-        let response = c.recognize_signature(signature)?
+    recognize_pcm(c, samples, sample_rate, channels, .None)?
+}
+
+pub fn Client.recognize_pcm_cancellable(c: Client, samples: [i16], sample_rate: u32, channels: u16,
+    cancel: std.tasks.CancelSource) -> Response from {}
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    recognize_pcm(c, samples, sample_rate, channels, .Some(cancel))?
+}
+
+priv fn recognize_pcm(c: Client, samples: [i16], sample_rate: u32, channels: u16,
+    cancel: Option<view std.tasks.CancelSource>) -> Response from {}
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    check_cancel(cancel)?
+    let result = signature_from_pcm(samples, sample_rate, channels)?
+    check_cancel(cancel)?
+    if result is .Some(signature) {
+        let response = recognize_signature(c, signature, cancel)?
         return move response
     }
     let response = parse_response(std.bytes.of_str("{\"tagid\":\"\",\"matches\":[],\"track\":null}")[..])?
     move response
 }
 
-priv fn Client.decode_file(c: Client, path: str) -> Vec<i16>
+priv fn decode_file(c: Client, path: str, cancel: Option<view std.tasks.CancelSource>) -> Vec<i16>
     from {} needs { std.sys.Process } fails { Error } {
     if path.is_empty() { fail Error.InvalidAudio }
     // Explicit file protocol treats even a leading dash or scheme-looking name as a filename.
@@ -71,13 +86,17 @@ priv fn Client.decode_file(c: Client, path: str) -> Vec<i16>
         "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1",
     ]
     cmd.timeout_ns = c.config.timeout_seconds.to_u64() * 1000000000
-    let output = try { std.sys.run_bytes(cmd, 64 * 1024 * 1024)? } catch {
-        _ => fail Error.DecodeAudio { message: "could not execute FFmpeg" },
+    let output = try { capture(cmd, 64 * 1024 * 1024, cancel)? } catch {
+        std.sys.IoError { .. } => fail Error.DecodeAudio { message: "could not execute FFmpeg" },
+        _ => ?,
     }
     if output.timed_out { fail Error.DecodeAudio { message: "FFmpeg decoding timed out" } }
     if output.truncated { fail Error.DecodeAudio { message: "decoded audio exceeded 64 MiB" } }
     if !(output.status is .Code { code: 0 }) {
-        fail Error.DecodeAudio { message: std.text.from_utf8_lossy(output.stderr[..]) }
+        let message = if cancel.is_some() { "FFmpeg decoding failed" } else {
+            std.text.from_utf8_lossy(output.stderr[..])
+        }
+        fail Error.DecodeAudio { message: move message }
     }
     decode_pcm16le(output.stdout[..])?
 }
@@ -85,25 +104,55 @@ priv fn Client.decode_file(c: Client, path: str) -> Vec<i16>
 /// Generate a recognition signature from a local audio file without contacting Shazam.
 pub fn Client.signature_file(c: Client, path: str) -> Option<Signature>
     from {} needs { std.sys.Process } fails { Error } {
-    let samples = c.decode_file(path)?
+    let samples = decode_file(c, path, .None)?
     signature_from_pcm(samples[..], RATE, 1)?
+}
+
+/// Generate a signature with cancellable decoding and no HTTP request.
+pub fn Client.signature_file_cancellable(c: Client, path: str, cancel: std.tasks.CancelSource)
+    -> Option<Signature> from {} needs { std.sys.Process } fails { Error } {
+    let samples = decode_file(c, path, .Some(cancel))?
+    let signature = signature_from_pcm(samples[..], RATE, 1)?
+    check_cancel(.Some(cancel))?
+    move signature
 }
 
 pub fn Client.recognize_file(c: Client, path: str) -> Response
     from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
-    let samples = c.decode_file(path)?
-    let response = c.recognize_pcm(samples[..], RATE, 1)?
+    recognize_file(c, path, .None)?
+}
+
+pub fn Client.recognize_file_cancellable(c: Client, path: str, cancel: std.tasks.CancelSource)
+    -> Response from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    recognize_file(c, path, .Some(cancel))?
+}
+
+priv fn recognize_file(c: Client, path: str, cancel: Option<view std.tasks.CancelSource>) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    let samples = decode_file(c, path, cancel)?
+    let response = recognize_pcm(c, samples[..], RATE, 1, cancel)?
     move response
 }
 
 pub fn Client.recognize_bytes(c: Client, bytes: [u8]) -> Response
     from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    recognize_bytes(c, bytes, .None)?
+}
+
+pub fn Client.recognize_bytes_cancellable(c: Client, bytes: [u8], cancel: std.tasks.CancelSource)
+    -> Response from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    recognize_bytes(c, bytes, .Some(cancel))?
+}
+
+priv fn recognize_bytes(c: Client, bytes: [u8], cancel: Option<view std.tasks.CancelSource>) -> Response
+    from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    check_cancel(cancel)?
     let dir = temp_input("audio")?
     defer cleanup_input(dir)?
     let path = std.path.join(dir, "audio")
     try { std.sys.Fs.write(path, bytes.to_vec())? } catch {
         _ => fail Error.DecodeAudio { message: "could not stage input audio" },
     }
-    let response = c.recognize_file(path)?
+    let response = recognize_file(c, path, cancel)?
     move response
 }

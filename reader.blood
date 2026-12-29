@@ -1,0 +1,71 @@
+namespace shazam
+
+priv const MAX_READER_BYTES: u64 = 64 * 1024 * 1024
+
+/// Recognize encoded audio from a borrowed POSIX file or pipe descriptor at its current position.
+/// A single reader must own the descriptor's read position for the duration of the call.
+pub fn Client.recognize_reader(c: Client, reader: std.os.Fd, cancel: std.tasks.CancelSource)
+    -> Response from {} needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    let cancellation: Option<view std.tasks.CancelSource> = .Some(cancel)
+    check_cancel(cancellation)?
+    let dir = temp_input("audio")?
+    defer cleanup_input(dir)?
+    let path = std.path.join(dir, "audio")
+    stage_reader(reader, path, c.config.timeout_seconds, MAX_READER_BYTES, cancellation)?
+    recognize_file(c, path, cancellation)?
+}
+
+priv fn stage_reader(reader: std.os.Fd, path: str, timeout_seconds: u32, limit: u64,
+    cancel: Option<view std.tasks.CancelSource>) needs { std.sys.Fs } fails { Error } {
+    if std.sys.Fs.native_fd(reader) is .None {
+        fail Error.InvalidRequest { message: "recognize_reader requires a native input descriptor" }
+    }
+    try {
+        provide { std.sys.Poll.Live } { stage_input(reader, path, timeout_seconds, limit, cancel)? }
+    } catch {
+        std.sys.IoError { .. } => fail Error.DecodeAudio { message: "could not read or stage input audio" },
+        _ => ?,
+    }
+}
+
+priv fn stage_input(reader: std.os.Fd, path: str, timeout_seconds: u32, limit: u64,
+    cancel: Option<view std.tasks.CancelSource>)
+    needs { std.sys.Fs, std.sys.Poll } fails { Error, std.sys.IoError } {
+    // epoll rejects regular files. Only non-file streams need a readiness wait.
+    let kind = std.sys.Fs.stat_fd(reader)?.kind
+    if kind is .Dir { fail Error.InvalidAudio }
+    let wait = kind != .File
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll)?
+    if wait {
+        std.sys.Poll.register(mut poll, reader.borrow().raw_fd(), std.sys.Token { raw: 1 },
+            std.sys.Interest.of(.Readable))?
+    }
+    let events = Vec.new<std.sys.PollEvent>()
+    let target = try { std.sys.Fs.open(path, .CreateNew)? } catch {
+        _ => fail Error.DecodeAudio { message: "could not open staged input audio" },
+    }
+    defer std.sys.Fs.close_quiet(move target)
+    let chunk = std.bytes.Bytes.new()
+    let total = 0u64
+    let deadline = std.perf.now_ns().saturating_add(timeout_seconds.to_u64() * 1000000000)
+    while true {
+        check_cancel(cancel)?
+        let remaining = deadline.saturating_sub(std.perf.now_ns())
+        if remaining == 0 { fail Error.DecodeAudio { message: "reading audio timed out" } }
+        if wait {
+            let ready = std.sys.Poll.wait(mut poll, mut events, .Some(std.num.min(remaining, CANCEL_POLL_NS)))?
+            if ready == 0 { continue }
+            check_cancel(cancel)?
+        }
+        chunk.clear()
+        let read = std.sys.Fs.read_some_max(reader, mut chunk, std.num.min(65536u64, limit - total + 1))?
+        check_cancel(cancel)?
+        if read == 0 { break }
+        if read > limit - total { fail Error.DecodeAudio { message: "encoded audio exceeded the reader limit" } }
+        try { std.sys.Fs.write_all(target, chunk.view_of())? } catch {
+            _ => fail Error.DecodeAudio { message: "could not stage input audio" },
+        }
+        total += read
+    }
+}

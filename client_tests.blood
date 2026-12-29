@@ -32,8 +32,7 @@ test "local HTTP recognition and catalog" {
         assert recognized.json.contains("9007199254740993")
 
         // One second of silence in a synthetic PCM WAV verifies the actual decoder subprocess.
-        let wav = std.enc.base64_decode_vec(std.bytes.of_str("UklGRqR9AABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQB9AAA=")[..], .Standard)?
-        for _ in 0u64..32000 { wav.push(0) }
+        let wav = synthetic_wav()?
         let decoded = client.recognize_bytes(wav[..])?
         assert recognition_track(decoded.document()?) is .Some(_)
         let dir = temp_input("signature-file")?
@@ -77,5 +76,204 @@ test "local HTTP recognition and catalog" {
             error => fail error,
         }
         assert invalid
+    }
+}
+
+priv fn synthetic_wav() -> Vec<u8> fails { std.Malformed } {
+    let wav = std.enc.base64_decode_vec(std.bytes.of_str("UklGRqR9AABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQB9AAA=")[..], .Standard)?
+    for _ in 0u64..32000 { wav.push(0) }
+    move wav
+}
+
+test "reader recognizes synthetic WAV and borrows its input" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("python3")
+        cmd.args = ["tests/http_fixture.py"]
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        defer std.sys.IoChild.abort(move child)
+        let port = std.bytes.Bytes.new()
+        child.read_stdout_within(mut port, 5000000000)?
+        let base = "http://127.0.0.1:${std.text.trim(port.to_str()?)}"
+        let client = Client.new(Config {
+            recognition_url: .Some("${base}/recognize"),
+            headers: [Header { name: "X-Fixture", value: "test" }],
+            timeout_seconds: 3, attempts: 2,
+        })?
+        let dir = temp_input("reader-test")?
+        defer cleanup_input(dir)?
+        let path = std.path.join(dir, "audio.wav")
+        std.sys.Fs.write(path, synthetic_wav()?)?
+        let reader = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move reader)
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let response = client.recognize_reader(reader, cancel)?
+        assert recognition_track(response.document()?) is .Some(_)
+        let after = std.bytes.Bytes.new()
+        assert std.sys.Fs.read_some(reader, mut after)? == 0
+    }
+}
+
+test "reader stages at most its byte limit" {
+    provide { std.sys.Host } {
+        let dir = temp_input("reader-limit")?
+        defer cleanup_input(dir)?
+        let path = std.path.join(dir, "audio.wav")
+        let wav = synthetic_wav()?
+        let limit = wav.len()
+        std.sys.Fs.write(path, wav)?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let reader = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move reader)
+        let exact = std.path.join(dir, "exact")
+        stage_reader(reader, exact, 3, limit, .Some(cancel))?
+        assert std.sys.Fs.stat(exact)?.len == limit
+        let oversized = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move oversized)
+        let limited = std.path.join(dir, "limited")
+        let rejected = try {
+            stage_reader(oversized, limited, 3, limit - 1, .Some(cancel))?
+            false
+        } catch {
+            Error.DecodeAudio { message } => message.contains("reader limit"),
+            _ => ?,
+        }
+        assert rejected
+        assert std.sys.Fs.stat(limited)?.len < limit
+    }
+}
+
+priv fn stop_when_started(marker: str, cancel: std.tasks.CancelSource) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns() + 2000000000
+    defer cancel.cancel()
+    while std.perf.now_ns() < deadline {
+        if std.sys.Fs.exists(marker)? {
+            std.time.sleep(std.time.millis(80))
+            return true
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+    false
+}
+
+test "cancellation stops FFmpeg after its output closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = temp_input("cancel-decode")?
+        defer cleanup_input(dir)?
+        let path = std.path.join(dir, "sample.wav")
+        let marker = std.path.join(dir, "sample.started")
+        std.sys.Fs.write(path, synthetic_wav()?)?
+        let client = Client.new(Config { ffmpeg: "tests/stalled_decoder.py", timeout_seconds: 10 })?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        scope {
+            let stop = fork { stop_when_started(marker, cancel)? }
+            let start = std.perf.now_ns()
+            let result = try client.signature_file_cancellable(path, cancel)
+            let elapsed = std.perf.now_ns() - start
+            assert std.tasks.Task.join(move stop)?
+            assert result is .Err(Error.Cancelled {})
+            assert elapsed < 2000000000
+        }
+    }
+}
+
+priv fn cancel_request(path: str, signature: Signature, base: str, marker: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
+    fails { Error, std.sys.IoError } {
+    let client = Client.new(Config {
+        recognition_url: .Some("${base}/${path}"),
+        timeout_seconds: 10, attempts: 2,
+    })?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    scope {
+        let stop = fork { stop_when_started(marker, cancel)? }
+        let start = std.perf.now_ns()
+        let result = try client.recognize_signature_cancellable(signature, cancel)
+        let elapsed = std.perf.now_ns() - start
+        assert std.tasks.Task.join(move stop)?
+        assert result is .Err(Error.Cancelled {})
+        assert elapsed < 2000000000
+    }
+}
+
+test "cancellation interrupts a loopback request and retry backoff" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = temp_input("cancel-request")?
+        defer cleanup_input(dir)?
+        let marker = std.path.join(dir, "started")
+        let cmd = std.sys.command("python3")
+        cmd.args = ["tests/http_fixture.py", marker.clone()]
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        defer std.sys.IoChild.abort(move child)
+        let port = std.bytes.Bytes.new()
+        child.read_stdout_within(mut port, 5000000000)?
+        let base = "http://127.0.0.1:${std.text.trim(port.to_str()?)}"
+        let .Some(signature) = signature_from_pcm(Vec.filled(16000, 0i16)[..], 16000, 1)? else {
+            assert false
+            return
+        }
+        cancel_request("retry", signature, base, marker)?
+        std.sys.Fs.remove(marker)?
+        cancel_request("delayed", signature, base, marker)?
+    }
+}
+
+test "cancellation interrupts a reader waiting for more encoded audio" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = temp_input("cancel-reader")?
+        defer cleanup_input(dir)?
+        let path = std.path.join(dir, "fifo")
+        let make_fifo = std.sys.command("python3")
+        make_fifo.args = ["-c", "import os, sys; os.mkfifo(sys.argv[1])", path.clone()]
+        make_fifo.timeout_ns = 3000000000
+        assert std.sys.run_bytes(make_fifo, 1024)?.status is .Code { code: 0 }
+        let writer = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move writer)
+        let reader = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move reader)
+        std.sys.Fs.write_all(writer, [82u8, 73, 70, 70][..])?
+        let staged = std.path.join(dir, "staged")
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        scope {
+            let stop = fork { stop_when_started(staged, cancel)? }
+            let start = std.perf.now_ns()
+            let result = try stage_reader(reader, staged, 10, MAX_READER_BYTES, .Some(cancel))
+            let elapsed = std.perf.now_ns() - start
+            assert std.tasks.Task.join(move stop)?
+            assert result is .Err(Error.Cancelled {})
+            assert elapsed < 2000000000
+        }
+        assert std.sys.Fs.stat(staged)?.len == 4
+        // The caller still owns both descriptors.
+        std.sys.Fs.stat_fd(reader)?
+        let _ = std.sys.Fs.stat_fd(writer)?
+    }
+}
+
+test "cancellable process capture enforces its output limit" {
+    provide { std.sys.Host } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let cmd = std.sys.command("python3")
+        cmd.args = ["-c", "import sys; sys.stdout.buffer.write(b'x' * 1048576); sys.stdout.flush()"]
+        cmd.timeout_ns = 3000000000
+        let limited = capture(cmd, 1024, .Some(cancel))?
+        assert limited.truncated
+        assert limited.stdout.is_empty()
+        cancel.cancel()
+        let cancelled = try { capture(cmd, 1024, .Some(cancel))?; false } catch {
+            Error.Cancelled => true,
+            _ => ?,
+        }
+        assert cancelled
     }
 }

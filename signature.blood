@@ -6,6 +6,7 @@ priv const RATES: [u32; 6] = [8000, 11025, 16000, 32000, 44100, 48000]
 
 pub enum Error {
     InvalidAudio
+    Cancelled
     InvalidLimits
     InvalidSignature
     Checksum

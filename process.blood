@@ -1,0 +1,80 @@
+namespace shazam
+
+priv const CANCEL_POLL_NS: u64 = 20000000
+
+priv fn check_cancel(cancel: Option<view std.tasks.CancelSource>) fails { Error } {
+    if cancel is .Some(source) {
+        if source.is_cancelled() || std.tasks.scope_cancelled() { fail Error.Cancelled }
+    }
+}
+
+priv fn retry_pause(cancel: Option<view std.tasks.CancelSource>, millis: i64)
+    needs { std.sys.Clock } fails { Error } {
+    if cancel is .None {
+        std.time.sleep(std.time.millis(millis))
+        return
+    }
+    let deadline = std.sys.Clock.now().saturating_add(millis.to_u64() * 1000000)
+    while true {
+        check_cancel(cancel)?
+        let remaining = deadline.saturating_sub(std.sys.Clock.now())
+        if remaining == 0 { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(remaining, CANCEL_POLL_NS).to_i64() })
+    }
+}
+
+priv fn capture(cmd: std.sys.Command, limit: u64, cancel: Option<view std.tasks.CancelSource>)
+    -> std.sys.BytesOutput from {} needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    if cancel is .None { return std.sys.run_bytes(cmd, limit)? }
+    check_cancel(cancel)?
+    let deadline = std.perf.now_ns().saturating_add(cmd.timeout_ns)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+    defer std.sys.IoChild.abort(move child)
+    // IoChild can buffer the other stream while waiting. Drop stderr here so that
+    // every captured byte passes through the explicit stdout limit below.
+    let buffer = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        check_cancel(cancel)?
+        let remaining = deadline.saturating_sub(std.perf.now_ns())
+        if remaining == 0 { return std.sys.BytesOutput { status: .Unknown, stdout: [], timed_out: true } }
+        chunk.clear()
+        let read = try {
+            child.read_stdout_within(mut chunk, std.num.min(remaining, CANCEL_POLL_NS))?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                check_cancel(cancel)?
+                if kind is .TimedOut { continue }
+                fail std.sys.IoError { kind, path }
+            },
+        }
+        if read > limit - buffer.len() {
+            return std.sys.BytesOutput { status: .Unknown, stdout: [], truncated: true }
+        }
+        if read == 0 { break }
+        buffer.push_bytes(chunk.view_of())
+    }
+    while true {
+        check_cancel(cancel)?
+        let remaining = deadline.saturating_sub(std.perf.now_ns())
+        if remaining == 0 { return std.sys.BytesOutput { status: .Unknown, stdout: [], timed_out: true } }
+        let exit = try {
+            child.wait_within(std.num.min(remaining, CANCEL_POLL_NS))?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                check_cancel(cancel)?
+                if kind is .TimedOut {
+                    return std.sys.BytesOutput { status: .Unknown, stdout: [], timed_out: true }
+                }
+                fail std.sys.IoError { kind, path }
+            },
+        }
+        if exit is .Some(status) {
+            check_cancel(cancel)?
+            return std.sys.BytesOutput { status, stdout: std.bytes.Bytes.into_vec(move buffer) }
+        }
+    }
+    fail std.sys.IoError { kind: .Invalid, path: cmd.program.clone() }
+}
