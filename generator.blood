@@ -20,8 +20,10 @@ pub struct Generator {
 priv struct Pipeline {
     samples: Vec<f64>
     position: u64
-    real: Vec<f32>
-    imag: Vec<f32>
+    real: Vec<f64>
+    imag: Vec<f64>
+    cosine: Vec<f64>
+    sine: Vec<f64>
     spectra: Vec<f64>
     spread: Vec<f64>
     passes: u64
@@ -71,13 +73,20 @@ pub fn Generator.next_signature(mut g: Generator) -> Option<Signature> {
     let pipeline = Pipeline {
         samples: Vec.filled(FFT_SIZE, 0.0f64),
         position: 0,
-        real: Vec.filled(FFT_SIZE, 0.0f32),
-        imag: Vec.filled(FFT_SIZE, 0.0f32),
+        real: Vec.filled(FFT_SIZE, 0.0f64),
+        imag: Vec.filled(FFT_SIZE, 0.0f64),
+        cosine: Vec.with_capacity(FFT_SIZE / 2),
+        sine: Vec.with_capacity(FFT_SIZE / 2),
         spectra: Vec.filled(RING * BINS, 0.0f64),
         spread: Vec.filled(RING * BINS, 0.0f64),
         passes: 0,
     }
     let signature = Signature { sample_rate: RATE, number_samples: 0, bands: Vec.new() }
+    for k in 0u64..FFT_SIZE / 2 {
+        let angle = -6.283185307179586 * k.to_f64() / 2048.0
+        pipeline.cosine.push(angle.cos())
+        pipeline.sine.push(angle.sin())
+    }
     for id in 0u32..4u32 { signature.bands.push(Band { id, peaks: Vec.new() }) }
     let total = 0u64
     while g.pending.len() - g.offset >= FRAME
@@ -108,16 +117,60 @@ priv fn magnitude(power: f64) -> f64 {
     power.max(1.0 / 64.0).ln() * 1477.3 + 6144.0
 }
 
+// Double precision, as the reference: quiet bins decide peaks, and 32-bit rounding noise
+// is large enough to change them.
+priv fn fft(mut p: Pipeline) {
+    let j = 0u64
+    for i in 1u64..FFT_SIZE {
+        let bit = FFT_SIZE / 2
+        while j & bit != 0 {
+            j ^= bit
+            bit /= 2
+        }
+        j ^= bit
+        if i < j {
+            let re = p.real[i]
+            p.real[i] = p.real[j]
+            p.real[j] = re
+            let im = p.imag[i]
+            p.imag[i] = p.imag[j]
+            p.imag[j] = im
+        }
+    }
+    let size = 2u64
+    while size <= FFT_SIZE {
+        let half = size / 2
+        let step = FFT_SIZE / size
+        let start = 0u64
+        while start < FFT_SIZE {
+            for offset in 0u64..half {
+                let low = start + offset
+                let high = low + half
+                let cosine = p.cosine[offset * step]
+                let sine = p.sine[offset * step]
+                let re = p.real[high] * cosine - p.imag[high] * sine
+                let im = p.real[high] * sine + p.imag[high] * cosine
+                p.real[high] = p.real[low] - re
+                p.imag[high] = p.imag[low] - im
+                p.real[low] += re
+                p.imag[low] += im
+            }
+            start += size
+        }
+        size *= 2
+    }
+}
+
 priv fn process_frame(mut p: Pipeline, window: [f64], mut bands: Vec<Band>) -> u64 {
     for i in 0u64..FFT_SIZE {
-        p.real[i] = (p.samples[(p.position + i) % FFT_SIZE] * window[i]).to_f32()
+        p.real[i] = p.samples[(p.position + i) % FFT_SIZE] * window[i]
         p.imag[i] = 0.0
     }
-    audio.fft_radix2_inplace(mut p.real, mut p.imag, FFT_SIZE)
+    fft(mut p)
     let current = row(p.passes, 0)
     for i in 0u64..BINS {
-        let re = p.real[i].to_f64()
-        let im = p.imag[i].to_f64()
+        let re = p.real[i]
+        let im = p.imag[i]
         p.spectra[current + i] = ((re * re + im * im) / 131072.0).max(1e-10)
     }
     let r1 = row(p.passes, -1)

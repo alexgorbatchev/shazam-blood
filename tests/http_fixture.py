@@ -7,6 +7,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from select import select
+from socketserver import TCPServer
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -146,6 +147,14 @@ class Fixture(BaseHTTPRequestHandler):
         self.reply(200, {"path": url.path, "query": query})
 
 
-with HTTPServer(("127.0.0.1", 0), Fixture) as server:
+class Loopback(HTTPServer):
+    def server_bind(self):
+        # HTTPServer would reverse-resolve the address, which can outlast the tests'
+        # startup deadline on a host with a slow resolver.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = "localhost", self.server_address[1]
+
+
+with Loopback(("127.0.0.1", 0), Fixture) as server:
     print(server.server_port, flush=True)
     server.serve_forever()
