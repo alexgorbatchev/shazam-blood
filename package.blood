@@ -3,5 +3,5 @@ Package {
     caps: [.Process, .Clock, .Random, .Fs, .Env]
     test_caps: [.Process, .Clock, .Random, .Fs, .Env, .Net, .Scheduler]
     deps: [Dep { name: "audio", source: .Blood }]
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }
